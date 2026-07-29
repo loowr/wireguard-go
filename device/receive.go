@@ -45,6 +45,15 @@ type QueueInboundElementsContainer struct {
 	elems   []*QueueInboundElement
 }
 
+func (q *QueueInboundElementsContainer) recycle(device *Device) {
+	q.filling.Wait()
+	for _, elem := range q.elems {
+		device.PutMessageBuffer(elem.buffer)
+		device.PutInboundElement(elem)
+	}
+	device.PutInboundElementsContainer(q)
+}
+
 // clearPointers clears elem fields that contain pointers.
 // This makes the garbage collector's life easier and
 // avoids accidentally keeping other objects around unnecessarily.
@@ -226,17 +235,7 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 			}
 		}
 		for peer, elemsContainer := range elemsByPeer {
-			if peer.isRunning.Load() {
-				elemsContainer.filling.Add(1)
-				peer.queue.inbound.c <- elemsContainer
-				device.queue.decryption.c <- elemsContainer
-			} else {
-				for _, elem := range elemsContainer.elems {
-					device.PutMessageBuffer(elem.buffer)
-					device.PutInboundElement(elem)
-				}
-				device.PutInboundElementsContainer(elemsContainer)
-			}
+			peer.queueInboundElems(elemsContainer)
 			delete(elemsByPeer, peer)
 		}
 	}

@@ -18,14 +18,15 @@ import (
 )
 
 type Peer struct {
-	isRunning         atomic.Bool
-	keypairs          Keypairs
-	handshake         Handshake
-	device            *Device
-	stopping          sync.WaitGroup // routines pending stop
-	txBytes           atomic.Uint64  // bytes send to peer (endpoint)
-	rxBytes           atomic.Uint64  // bytes received from peer
-	lastHandshakeNano atomic.Int64   // nano seconds since epoch
+	isRunning          atomic.Bool
+	activeQueueWriters atomic.Int64
+	keypairs           Keypairs
+	handshake          Handshake
+	device             *Device
+	stopping           sync.WaitGroup // routines pending stop
+	txBytes            atomic.Uint64  // bytes send to peer (endpoint)
+	rxBytes            atomic.Uint64  // bytes received from peer
+	lastHandshakeNano  atomic.Int64   // nano seconds since epoch
 
 	sessionState struct {
 		sync.Mutex
@@ -101,8 +102,6 @@ func (device *Device) NewPeer(pk NoisePublicKey) (*Peer, error) {
 
 	peer.cookieGenerator.Init(pk)
 	peer.device = device
-	peer.queue.outbound = newAutodrainingOutboundQueue(device)
-	peer.queue.inbound = newAutodrainingInboundQueue(device)
 	peer.queue.staged = make(chan *QueueOutboundElementsContainer, QueueStagedSize)
 
 	// map public key
@@ -240,11 +239,10 @@ func (peer *Peer) Start() {
 	peer.handshake.mutex.Unlock()
 
 	peer.device.queue.encryption.wg.Add(1) // keep encryption queue open for our writes
+	peer.queue.inbound = newAutodrainingInboundQueue(peer.device)
+	peer.queue.outbound = newAutodrainingOutboundQueue(peer.device)
 
 	peer.timersStart()
-
-	device.flushInboundQueue(peer.queue.inbound.c)
-	device.flushOutboundQueue(peer.queue.outbound.c)
 
 	// Use the device batch size, not the bind batch size, as the device size is
 	// the size of the batch pools.
@@ -321,6 +319,46 @@ func (peer *Peer) ExpireCurrentKeypairs() {
 	peer.sessionState.Unlock()
 }
 
+func (peer *Peer) withQueueWriter(enqueue func()) bool {
+	// Checking isRunning on both sides of the atomic increment is required
+	// to prevent starvation of [Peer.Stop] and ensure mutual exclusion around
+	// the critical section (enqueue).
+	if !peer.isRunning.Load() {
+		return false
+	}
+	peer.activeQueueWriters.Add(1)
+	queued := peer.isRunning.Load()
+	if queued {
+		enqueue() // run the critical section
+	}
+	peer.activeQueueWriters.Add(-1)
+	return queued
+}
+
+func (peer *Peer) queueOutboundElems(elemsContainer *QueueOutboundElementsContainer) (queued bool) {
+	queued = peer.withQueueWriter(func() {
+		elemsContainer.filling.Add(1)
+		peer.queue.outbound.c <- elemsContainer
+		peer.device.queue.encryption.c <- elemsContainer
+	})
+	if !queued {
+		elemsContainer.recycle(peer.device)
+	}
+	return queued
+}
+
+func (peer *Peer) queueInboundElems(elemsContainer *QueueInboundElementsContainer) (queued bool) {
+	queued = peer.withQueueWriter(func() {
+		elemsContainer.filling.Add(1)
+		peer.queue.inbound.c <- elemsContainer
+		peer.device.queue.decryption.c <- elemsContainer
+	})
+	if !queued {
+		elemsContainer.recycle(peer.device)
+	}
+	return queued
+}
+
 func (peer *Peer) Stop() {
 	peer.state.Lock()
 	defer peer.state.Unlock()
@@ -328,13 +366,46 @@ func (peer *Peer) Stop() {
 	if !peer.isRunning.Swap(false) {
 		return
 	}
+	// Drain packet queues until there are no outstanding writers. Channel
+	// writers must perform these atomic operations in the inverse order:
+	// increment peer.activeQueueWriters BEFORE checking peer.isRunning.
+	for peer.activeQueueWriters.Load() != 0 {
+	InboundLoop:
+		for {
+			select {
+			case elemsContainer := <-peer.queue.inbound.c:
+				elemsContainer.filling.Wait()
+				for _, elem := range elemsContainer.elems {
+					peer.device.PutMessageBuffer(elem.buffer)
+					peer.device.PutInboundElement(elem)
+				}
+				peer.device.PutInboundElementsContainer(elemsContainer)
+			default:
+				break InboundLoop
+			}
+		}
+	OutboundLoop:
+		for {
+			select {
+			case elemsContainer := <-peer.queue.outbound.c:
+				elemsContainer.filling.Wait()
+				for _, elem := range elemsContainer.elems {
+					peer.device.PutMessageBuffer(elem.buffer)
+					peer.device.PutOutboundElement(elem)
+				}
+				peer.device.PutOutboundElementsContainer(elemsContainer)
+			default:
+				break OutboundLoop
+			}
+		}
+	}
 
 	peer.device.log.Verbosef("%v - Stopping", peer)
 
 	peer.timersStop()
 	// Signal that RoutineSequentialSender and RoutineSequentialReceiver should exit.
-	peer.queue.inbound.c <- nil
-	peer.queue.outbound.c <- nil
+	close(peer.queue.inbound.c)
+	close(peer.queue.outbound.c)
 	peer.stopping.Wait()
 	peer.device.queue.encryption.wg.Done() // no more writes to encryption queue from us
 
