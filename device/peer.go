@@ -359,6 +359,37 @@ func (peer *Peer) queueInboundElems(elemsContainer *QueueInboundElementsContaine
 	return queued
 }
 
+func (peer *Peer) drainQueues() {
+	drainInbound := func() {
+		for {
+			select {
+			case elemsContainer := <-peer.queue.inbound.c:
+				elemsContainer.recycle(peer.device)
+			default:
+				return
+			}
+		}
+	}
+	drainOutbound := func() {
+		for {
+			select {
+			case elemsContainer := <-peer.queue.outbound.c:
+				elemsContainer.recycle(peer.device)
+			default:
+				return
+			}
+		}
+	}
+	for peer.activeQueueWriters.Load() != 0 {
+		// drain while writers may be active
+		drainInbound()
+		drainOutbound()
+	}
+	// no active writers, final drain
+	drainInbound()
+	drainOutbound()
+}
+
 func (peer *Peer) Stop() {
 	peer.state.Lock()
 	defer peer.state.Unlock()
@@ -366,39 +397,7 @@ func (peer *Peer) Stop() {
 	if !peer.isRunning.Swap(false) {
 		return
 	}
-	// Drain packet queues until there are no outstanding writers. Channel
-	// writers must perform these atomic operations in the inverse order:
-	// increment peer.activeQueueWriters BEFORE checking peer.isRunning.
-	for peer.activeQueueWriters.Load() != 0 {
-	InboundLoop:
-		for {
-			select {
-			case elemsContainer := <-peer.queue.inbound.c:
-				elemsContainer.filling.Wait()
-				for _, elem := range elemsContainer.elems {
-					peer.device.PutMessageBuffer(elem.buffer)
-					peer.device.PutInboundElement(elem)
-				}
-				peer.device.PutInboundElementsContainer(elemsContainer)
-			default:
-				break InboundLoop
-			}
-		}
-	OutboundLoop:
-		for {
-			select {
-			case elemsContainer := <-peer.queue.outbound.c:
-				elemsContainer.filling.Wait()
-				for _, elem := range elemsContainer.elems {
-					peer.device.PutMessageBuffer(elem.buffer)
-					peer.device.PutOutboundElement(elem)
-				}
-				peer.device.PutOutboundElementsContainer(elemsContainer)
-			default:
-				break OutboundLoop
-			}
-		}
-	}
+	peer.drainQueues()
 
 	peer.device.log.Verbosef("%v - Stopping", peer)
 
