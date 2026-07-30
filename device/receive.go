@@ -438,9 +438,6 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 	bufs := make([][]byte, 0, maxBatchSize)
 
 	for elemsContainer := range peer.queue.inbound.c {
-		if elemsContainer == nil {
-			return
-		}
 		peer.processInboundContainer(elemsContainer, bufs[:0])
 	}
 }
