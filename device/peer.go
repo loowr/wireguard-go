@@ -71,8 +71,8 @@ type Peer struct {
 
 	queue struct {
 		staged   chan *QueueOutboundElementsContainer // staged packets before a handshake is available
-		outbound *autodrainingOutboundQueue           // sequential ordering of udp transmission
-		inbound  *autodrainingInboundQueue            // sequential ordering of tun writing
+		outbound chan *QueueOutboundElementsContainer // sequential ordering of udp transmission
+		inbound  chan *QueueInboundElementsContainer  // sequential ordering of tun writing
 	}
 
 	cookieGenerator             CookieGenerator
@@ -239,8 +239,8 @@ func (peer *Peer) Start() {
 	peer.handshake.mutex.Unlock()
 
 	peer.device.queue.encryption.wg.Add(1) // keep encryption queue open for our writes
-	peer.queue.inbound = newAutodrainingInboundQueue(peer.device)
-	peer.queue.outbound = newAutodrainingOutboundQueue(peer.device)
+	peer.queue.inbound = make(chan *QueueInboundElementsContainer, QueueInboundSize)
+	peer.queue.outbound = make(chan *QueueOutboundElementsContainer, QueueOutboundSize)
 
 	peer.timersStart()
 
@@ -338,7 +338,7 @@ func (peer *Peer) withQueueWriter(enqueue func()) bool {
 func (peer *Peer) queueOutboundElems(elemsContainer *QueueOutboundElementsContainer) (queued bool) {
 	queued = peer.withQueueWriter(func() {
 		elemsContainer.filling.Add(1)
-		peer.queue.outbound.c <- elemsContainer
+		peer.queue.outbound <- elemsContainer
 		peer.device.queue.encryption.c <- elemsContainer
 	})
 	if !queued {
@@ -350,7 +350,7 @@ func (peer *Peer) queueOutboundElems(elemsContainer *QueueOutboundElementsContai
 func (peer *Peer) queueInboundElems(elemsContainer *QueueInboundElementsContainer) (queued bool) {
 	queued = peer.withQueueWriter(func() {
 		elemsContainer.filling.Add(1)
-		peer.queue.inbound.c <- elemsContainer
+		peer.queue.inbound <- elemsContainer
 		peer.device.queue.decryption.c <- elemsContainer
 	})
 	if !queued {
@@ -363,7 +363,7 @@ func (peer *Peer) drainQueues() {
 	drainInbound := func() {
 		for {
 			select {
-			case elemsContainer := <-peer.queue.inbound.c:
+			case elemsContainer := <-peer.queue.inbound:
 				elemsContainer.recycle(peer.device)
 			default:
 				return
@@ -373,7 +373,7 @@ func (peer *Peer) drainQueues() {
 	drainOutbound := func() {
 		for {
 			select {
-			case elemsContainer := <-peer.queue.outbound.c:
+			case elemsContainer := <-peer.queue.outbound:
 				elemsContainer.recycle(peer.device)
 			default:
 				return
@@ -403,8 +403,8 @@ func (peer *Peer) Stop() {
 
 	peer.timersStop()
 	// Signal that RoutineSequentialSender and RoutineSequentialReceiver should exit.
-	close(peer.queue.inbound.c)
-	close(peer.queue.outbound.c)
+	close(peer.queue.inbound)
+	close(peer.queue.outbound)
 	peer.stopping.Wait()
 	peer.device.queue.encryption.wg.Done() // no more writes to encryption queue from us
 
